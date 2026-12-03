@@ -110,8 +110,8 @@ function simulate_experiment2(
         birth_probability=event_probability,
         death_probability=event_probability,
         initial_alive_fraction=0.7,
-        minimum_lifetime=15,
-        maximum_lifetime=50,
+        minimum_lifetime=round(Int, 15 * T / 50),
+        maximum_lifetime=round(Int, 50 * T / 50),
         allow_birth_at_T=false,
         minimum_active=minimum_active,
         rng=data_rng
