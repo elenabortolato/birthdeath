@@ -53,7 +53,9 @@ function fit_birthdeath(
     Delta_init_value=0.10,
     fixed_event_effects=false,
     coefficient_prior_mean=COEFFICIENT_PRIOR_MEAN,
-    coefficient_prior_sd=COEFFICIENT_PRIOR_SD
+    coefficient_prior_sd=COEFFICIENT_PRIOR_SD,
+    loading_update=LOADING_UPDATE,
+    run_mcmc=RUN_MCMC
 )
     fit_rng = MersenneTwister(10_000 + seed)
     Lambda_init = initialize_loading_paths(alive, k; scale=0.2, rng=fit_rng)
@@ -101,7 +103,7 @@ function fit_birthdeath(
         step_lambda=1.0,
         niter=500,
         tol=1e-6,
-        loading_update=LOADING_UPDATE,
+        loading_update=loading_update,
         verbose=false,
         rng=fit_rng
     )
@@ -112,17 +114,34 @@ function fit_birthdeath(
             Delta=copy(em.Delta),
             gamma=em.gamma,
             coefficients=copy(em.coefficient_vector),
+            Lambda=[copy(L) for L in em.Lambda],
             seconds=em_seconds
         )
     ]
-    RUN_MCMC || return fits
+    run_mcmc || return fits
+    push!(fits, "mcmc" => mcmc_fit(
+        Y, alive, k, seed, em.Lambda, em.Delta, em.coefficient_vector;
+        tau_active=tau_active, prior_mean=prior_mean, prior_sd=prior_sd,
+        fixed_event_effects=fixed_event_effects
+    ))
+    return fits
+end
 
+"""Plain MCMC chain (N_BURNIN + N_SAMPLES sweeps) from the given start."""
+function mcmc_fit(
+    Y, alive, k, seed, Lambda_init, Delta_init, coefficients_init;
+    tau_active=0.75,
+    prior_mean=COEFFICIENT_PRIOR_MEAN,
+    prior_sd=COEFFICIENT_PRIOR_SD,
+    fixed_event_effects=false,
+    chain_seed=30_000 + seed
+)
     started = time()
     chain = MCMC_time_varying(
         Y, alive, k;
-        Lambda_init=[copy(L) for L in em.Lambda],
-        Delta_init=copy(em.Delta),
-        coefficients_init=copy(em.coefficient_vector),
+        Lambda_init=[copy(L) for L in Lambda_init],
+        Delta_init=copy(Delta_init),
+        coefficients_init=copy(coefficients_init),
         sigma_initial=TAU0 / sqrt(k),
         sigma_active=tau_active / sqrt(k),
         sigma_inactive=TAU_INACTIVE / sqrt(k),
@@ -133,16 +152,15 @@ function fit_birthdeath(
         coefficient_mask=fixed_event_effects ? [true, false, false] : [true, true, true],
         n_burnin=N_BURNIN,
         n_samples=N_SAMPLES,
-        rng=MersenneTwister(30_000 + seed)
+        rng=MersenneTwister(chain_seed)
     )
-    push!(fits, "mcmc" => (
+    return (
         Omega=chain.Omega_mean,
         Delta=chain.Delta_mean,
         gamma=chain.gamma,
         coefficients=chain.coefficient_mean,
         seconds=time() - started
-    ))
-    return fits
+    )
 end
 
 # ----------------------------------------------------------------------------
