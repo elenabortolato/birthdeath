@@ -31,7 +31,7 @@ using .BirthDeathGraphicalModels
 const BGM = BirthDeathGraphicalModels
 
 # Data-generating values (paper, Section 7.4).
-const T = 50
+const T = parse(Int, get(ENV, "PAPER_T", "50"))
 const TAU0 = 1.5
 const TAU_CHANGE = 1.5
 const DELTA = 0.2

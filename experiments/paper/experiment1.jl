@@ -21,8 +21,8 @@ include(joinpath(@__DIR__, "common.jl"))
 include(joinpath(@__DIR__, "..", "..", "src", "ControlledPrecisionExperiments.jl"))
 using .ControlledPrecisionExperiments: sparse_precision
 
-const T_EXP1 = 50
-const CHANGEPOINT = 26
+const T_EXP1 = parse(Int, get(ENV, "PAPER_T", "50"))
+const CHANGEPOINT = T_EXP1 ÷ 2 + 1
 
 function simulate_experiment1(p, seed)
     rng = MersenneTwister(seed)
