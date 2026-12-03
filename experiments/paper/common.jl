@@ -16,6 +16,9 @@ include(joinpath(@__DIR__, "..", "birthdeath", "run_experiment2.jl"))
 const N_BURNIN = parse(Int, get(ENV, "MCMC_BURNIN", "500"))
 const N_SAMPLES = parse(Int, get(ENV, "MCMC_SAMPLES", "1000"))
 const RUN_MCMC = get(ENV, "PAPER_MCMC", "1") == "1"
+# :path is the O(T) Newton update of whole loading paths; :coordinate is the
+# original O(T^2) coordinate update used for the T = 50 results.
+const LOADING_UPDATE = Symbol(get(ENV, "PAPER_LOADING_UPDATE", "path"))
 
 """Parse key=value arguments over a dictionary of defaults (all strings)."""
 function parse_options(args, defaults::Dict{String, String})
@@ -98,6 +101,7 @@ function fit_birthdeath(
         step_lambda=1.0,
         niter=500,
         tol=1e-6,
+        loading_update=LOADING_UPDATE,
         verbose=false,
         rng=fit_rng
     )

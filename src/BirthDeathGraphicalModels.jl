@@ -1530,6 +1530,130 @@ function update_DiffLambda_hess!(
 end
 
 """
+Newton update of whole loading paths, one (spell, j, h) at a time.
+
+The objective is the same as in `update_DiffLambda_hess!`: the likelihood of
+the active spell plus the Gaussian (spike-and-slab weighted) prior on the
+increments D_t = lambda_t - lambda_{t-1}. In the levels lambda_a..lambda_b the
+prior is a random walk, so its Hessian is tridiagonal and the Newton step for
+the whole path is an O(T) tridiagonal solve. The likelihood curvature uses the
+same per-time approximation as the coordinate update. Each step is
+backtracked until the objective does not decrease, so the update is monotone.
+Cost per sweep is O(T p k) cache refreshes instead of O(T^2 p k).
+"""
+function update_loading_paths!(
+    state::TensorPrecisionModel,
+    gamma::AbstractMatrix;
+    step::Float64=1.0,
+    sigma_initial::Float64=1.0,
+    sigma_active::Float64=1.0,
+    sigma_inactive::Float64=0.01,
+    max_backtracks::Int=20,
+    min_step::Float64=1e-12,
+    max_jump::Float64=1.0,
+    shuffle_coords::Bool=true,
+    likelihood_temperature::Float64=1.0,
+    rng::AbstractRNG=Random.default_rng()
+)
+    T = length(state.DiffLambda)
+    p, k = size(state.DiffLambda[1])
+    size(gamma) == (p, T) ||
+        throw(DimensionMismatch("gamma must have size ($p,$T)"))
+
+    blocks = [
+        (a, j, h)
+        for j in 1:p
+        for a in 1:T
+        if is_birth(state.alive, a, j)
+        for h in 1:k
+    ]
+    shuffle_coords && Random.shuffle!(rng, blocks)
+
+    for (a, j, h) in blocks
+        b = active_spell_end(state.alive, a, j)
+        n = b - a + 1
+
+        precision = Vector{Float64}(undef, n)
+        for (i, t) in enumerate(a:b)
+            precision[i] = if i == 1
+                1.0 / sigma_initial^2
+            else
+                g = clamp(Float64(gamma[j, t]), 0.0, 1.0)
+                g / sigma_active^2 + (1.0 - g) / sigma_inactive^2
+            end
+        end
+
+        levels = [state.Lambda[t][j, h] for t in a:b]
+        increments(x) = [i == 1 ? x[1] : x[i] - x[i - 1] for i in 1:n]
+        prior_value(x) = -0.5 * sum(precision .* increments(x) .^ 2)
+
+        d = increments(levels)
+        gradient = zeros(Float64, n)
+        diagonal = zeros(Float64, n)
+        offdiagonal = zeros(Float64, max(n - 1, 0))
+        for (i, t) in enumerate(a:b)
+            g_lik, h_lik = lambda_likelihood_grad_hess(state, t, j, h)
+            gradient[i] = likelihood_temperature * g_lik - precision[i] * d[i]
+            diagonal[i] = likelihood_temperature * min(h_lik, 0.0) - precision[i]
+            if i < n
+                gradient[i] += precision[i + 1] * d[i + 1]
+                diagonal[i] -= precision[i + 1]
+                offdiagonal[i] = precision[i + 1]
+            end
+        end
+        maximum(abs, gradient) < 1e-14 && continue
+
+        # -H is positive definite: a diagonally dominant tridiagonal matrix.
+        direction = SymTridiagonal(-diagonal, -offdiagonal) \ gradient
+        all(isfinite, direction) || (direction = gradient)
+        largest = maximum(abs, direction)
+        largest > max_jump && (direction .*= max_jump / largest)
+        largest < 1e-14 && continue
+
+        old_objective =
+            likelihood_temperature * sum(view(state.logliks, a:b)) +
+            prior_value(levels)
+        local_step = step
+        accepted = false
+        for _ in 1:max_backtracks
+            proposal = levels .+ local_step .* direction
+            valid = true
+            for (i, t) in enumerate(a:b)
+                state.Lambda[t][j, h] = proposal[i]
+                try
+                    refresh_time_cache!(state, t)
+                catch
+                    valid = false
+                end
+            end
+            new_objective = valid ?
+                likelihood_temperature * sum(view(state.logliks, a:b)) +
+                prior_value(proposal) : -Inf
+            if isfinite(new_objective) && new_objective >= old_objective
+                new_d = increments(proposal)
+                for (i, t) in enumerate(a:b)
+                    state.DiffLambda[t][j, h] = new_d[i]
+                end
+                accepted = true
+                break
+            end
+            local_step *= 0.5
+            local_step < min_step && break
+        end
+        if !accepted
+            for (i, t) in enumerate(a:b)
+                state.Lambda[t][j, h] = levels[i]
+                refresh_time_cache!(state, t)
+            end
+        end
+    end
+
+    refresh_all_caches!(state)
+    state.iter += 1
+    return state
+end
+
+"""
 Last time of the segment that starts at s: the time before the next
 continuation of row j with gamma > 0.5, or the end of the active spell.
 """
@@ -2357,6 +2481,7 @@ function _EM_time_varying_core(
     shock_covariates::Symbol=:counts,
     network_link::Symbol=:partial_correlation,
     shock_center::Symbol=:previous,
+    loading_update::Symbol=:coordinate,
 
     niter::Int=100,
     step_delta::Float64=0.01,
@@ -2707,7 +2832,18 @@ function _EM_time_varying_core(
             sigma_inactive=sigma_current
         )
 
-        if shock_center == :previous
+        if shock_center == :previous && loading_update == :path
+            update_loading_paths!(
+                state,
+                gamma;
+                step=step_lambda,
+                sigma_initial=sigma_initial,
+                sigma_active=sigma_active,
+                sigma_inactive=sigma_current,
+                max_jump=1.0,
+                rng=rng
+            )
+        elseif shock_center == :previous
             update_DiffLambda_hess!(
                 state,
                 gamma;
@@ -3505,29 +3641,84 @@ function time_loglikelihood(
 end
 
 """
+Per-time pieces of the log likelihood that a change of one loading row updates
+cheaply: P_t = I + Lambda' Delta^{-1} Lambda, Lambda'y_t, and the terms that
+do not involve Lambda. Changing row j by `increment` is a rank-2 update of P_t
+and a rank-1 update of Lambda'y_t, so the new log likelihood costs one k x k
+Cholesky instead of rebuilding P_t from the m x k loadings. The cache is valid
+only while Lambda and Delta change through `apply_row_increment!`.
+"""
+struct RowLikelihoodCache
+    P::Vector{Matrix{Float64}}
+    Lty::Vector{Vector{Float64}}
+    constant::Vector{Float64}
+end
+
+function RowLikelihoodCache(state::TensorPrecisionModel)
+    T = length(state.Lambda)
+    k = size(state.Lambda[1], 2)
+    P = Vector{Matrix{Float64}}(undef, T)
+    Lty = Vector{Vector{Float64}}(undef, T)
+    constant = zeros(Float64, T)
+    for t in 1:T
+        idx = state.obs_idx[t]
+        Lambda_obs = state.Lambda[t][idx, :]
+        Delta_obs = state.Delta[idx]
+        y_obs = state.y[t, idx]
+        P[t] = Matrix{Float64}(I, k, k) + Lambda_obs' * (Lambda_obs ./ Delta_obs)
+        Lty[t] = Lambda_obs' * y_obs
+        constant[t] = isempty(idx) ? 0.0 :
+            sum(log, Delta_obs) - dot(Delta_obs .* y_obs, y_obs) -
+            length(idx) * log(2pi)
+    end
+    return RowLikelihoodCache(P, Lty, constant)
+end
+
+function cached_row_update(cache::RowLikelihoodCache, state, t, j, increment)
+    row = view(state.Lambda[t], j, :)
+    moved = row .+ increment
+    P = cache.P[t] .+ (moved * moved' .- row * row') ./ state.Delta[j]
+    Lty = cache.Lty[t] .+ state.y[t, j] .* increment
+    return P, Lty
+end
+
+function cached_time_loglikelihood(cache::RowLikelihoodCache, t, P, Lty)
+    C = cholesky(Symmetric(P); check=false)
+    issuccess(C) || return -Inf
+    return 0.5 * (cache.constant[t] + 2.0 * sum(log, diag(C.U)) - dot(Lty, Lty))
+end
+
+"""
 Change in the log likelihood when row j of the loadings moves by `increment`
 at times s..last_t (by default the rest of the active spell starting at s).
 Returns the change and the new per-time log likelihoods.
 """
 function row_increment_loglik_change(
-    state, s, j, increment, last_t=active_spell_end(state.alive, s, j)
+    state, s, j, increment, last_t=active_spell_end(state.alive, s, j);
+    cache::Union{Nothing, RowLikelihoodCache}=nothing
 )
     new_values = Vector{Float64}(undef, last_t - s + 1)
     change = 0.0
     for (i, t) in enumerate(s:last_t)
-        idx = state.obs_idx[t]
-        Lambda_obs = state.Lambda[t][idx, :]
-        view(Lambda_obs, state.local_pos[t, j], :) .+= increment
-        new_values[i] = time_loglikelihood(
-            Lambda_obs, state.Delta[idx], view(state.y, t, idx)
-        )
+        if cache === nothing
+            idx = state.obs_idx[t]
+            Lambda_obs = state.Lambda[t][idx, :]
+            view(Lambda_obs, state.local_pos[t, j], :) .+= increment
+            new_values[i] = time_loglikelihood(
+                Lambda_obs, state.Delta[idx], view(state.y, t, idx)
+            )
+        else
+            P, Lty = cached_row_update(cache, state, t, j, increment)
+            new_values[i] = cached_time_loglikelihood(cache, t, P, Lty)
+        end
         change += new_values[i] - state.logliks[t]
     end
     return change, new_values
 end
 
 function apply_row_increment!(
-    state, s, j, increment, new_values, last_t=active_spell_end(state.alive, s, j)
+    state, s, j, increment, new_values, last_t=active_spell_end(state.alive, s, j);
+    cache::Union{Nothing, RowLikelihoodCache}=nothing
 )
     view(state.DiffLambda[s], j, :) .+= increment
     # A block that stops before the end of the spell leaves later levels as
@@ -3536,6 +3727,9 @@ function apply_row_increment!(
         view(state.DiffLambda[last_t + 1], j, :) .-= increment
     end
     for (i, t) in enumerate(s:last_t)
+        if cache !== nothing
+            cache.P[t], cache.Lty[t] = cached_row_update(cache, state, t, j, increment)
+        end
         view(state.Lambda[t], j, :) .+= increment
         state.logliks[t] = new_values[i]
     end
@@ -3639,7 +3833,10 @@ new component's prior (lambda_jt ~ N(0, sigma_active^2 I) for a shock,
 lambda_{j,t-1} + N(0, sigma_inactive^2 I) otherwise), and a random walk in
 the current component.
 """
-function reset_loading_sweep!(chain::TemperedChain, settings::MCMCSettings, rng::AbstractRNG)
+function reset_loading_sweep!(
+    chain::TemperedChain, settings::MCMCSettings, rng::AbstractRNG;
+    cache::Union{Nothing, RowLikelihoodCache}=nothing
+)
     state = chain.state
     alive = state.alive
     k = size(state.Lambda[1], 2)
@@ -3671,13 +3868,13 @@ function reset_loading_sweep!(chain::TemperedChain, settings::MCMCSettings, rng:
                 settings.sigma_active .* randn(rng, k) :
                 previous .+ settings.sigma_inactive .* randn(rng, k)
             increment = proposed_level .- level
-            change, new_values = row_increment_loglik_change(state, t, j, increment, u)
+            change, new_values = row_increment_loglik_change(state, t, j, increment, u; cache=cache)
             log_ratio = beta * change + (proposed_z ?
                 log(pi_t) - log1p(-pi_t) :
                 log1p(-pi_t) - log(pi_t))
             chain.flip_tries += 1
             if log(rand(rng)) < log_ratio
-                apply_row_increment!(state, t, j, increment, new_values, u)
+                apply_row_increment!(state, t, j, increment, new_values, u; cache=cache)
                 chain.z[j, t] = proposed_z
                 level = proposed_level
                 d = proposed_level .- previous
@@ -3691,13 +3888,13 @@ function reset_loading_sweep!(chain::TemperedChain, settings::MCMCSettings, rng:
         end
 
         step = chain.rw_scale[kind] * sigma .* randn(rng, k)
-        change, new_values = row_increment_loglik_change(state, t, j, step, u)
+        change, new_values = row_increment_loglik_change(state, t, j, step, u; cache=cache)
         log_ratio = beta * change +
             gaussian_row_logdensity(position .+ step, sigma) -
             gaussian_row_logdensity(position, sigma)
         chain.rw_tries[kind] += 1
         if log(rand(rng)) < log_ratio
-            apply_row_increment!(state, t, j, step, new_values, u)
+            apply_row_increment!(state, t, j, step, new_values, u; cache=cache)
             chain.rw_accept[kind] += 1
         end
     end
@@ -3713,8 +3910,10 @@ function mcmc_sweep!(chain::TemperedChain, settings::MCMCSettings, rng::Abstract
     beta = chain.beta
     sigma_of(z) = z ? settings.sigma_active : settings.sigma_inactive
 
+    # Rebuilt every sweep: the Delta moves below change P_t.
+    cache = RowLikelihoodCache(state)
     if settings.shock_center == :zero
-        reset_loading_sweep!(chain, settings, rng)
+        reset_loading_sweep!(chain, settings, rng; cache=cache)
     else
         for (t, j) in settings.rows
             d = Vector(view(state.DiffLambda[t], j, :))
@@ -3733,13 +3932,13 @@ function mcmc_sweep!(chain::TemperedChain, settings::MCMCSettings, rng::Abstract
                 # Flip move: switch component, draw D from its prior.
                 proposed_z = !chain.z[j, t]
                 proposed_d = sigma_of(proposed_z) .* randn(rng, k)
-                change, new_values = row_increment_loglik_change(state, t, j, proposed_d .- d)
+                change, new_values = row_increment_loglik_change(state, t, j, proposed_d .- d; cache=cache)
                 log_ratio = beta * change + (proposed_z ?
                     log(pi_t) - log1p(-pi_t) :
                     log1p(-pi_t) - log(pi_t))
                 chain.flip_tries += 1
                 if log(rand(rng)) < log_ratio
-                    apply_row_increment!(state, t, j, proposed_d .- d, new_values)
+                    apply_row_increment!(state, t, j, proposed_d .- d, new_values; cache=cache)
                     chain.z[j, t] = proposed_z
                     d = proposed_d
                     chain.flip_accept += 1
@@ -3751,13 +3950,13 @@ function mcmc_sweep!(chain::TemperedChain, settings::MCMCSettings, rng::Abstract
 
             # Random walk within the current component.
             step = chain.rw_scale[kind] * sigma .* randn(rng, k)
-            change, new_values = row_increment_loglik_change(state, t, j, step)
+            change, new_values = row_increment_loglik_change(state, t, j, step; cache=cache)
             log_ratio = beta * change +
                 gaussian_row_logdensity(d .+ step, sigma) -
                 gaussian_row_logdensity(d, sigma)
             chain.rw_tries[kind] += 1
             if log(rand(rng)) < log_ratio
-                apply_row_increment!(state, t, j, step, new_values)
+                apply_row_increment!(state, t, j, step, new_values; cache=cache)
                 chain.rw_accept[kind] += 1
             end
         end
