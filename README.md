@@ -640,6 +640,80 @@ The results agree with Lemma (sequential ignorability) and (F1):
 - The damage is not confined to the selected coordinates: variables far
   from the selection boundary lose as much.
 
+### Longer panels: T = 250 (`results/paper/T250/`)
+
+With T = 50 and one observation per time point, p = 50 has 0.5
+observations per variable in each Experiment I regime. Even a ridge
+estimator tuned on the true Ω reaches an off-diagonal RV of only about
+0.3 there, so low off-diagonal recovery at p = 50 is a limit of the design.
+These runs use T = 250 (`PAPER_T=250`):
+
+- Experiment I's changepoint moves to t\* = 126.
+- Experiment II lifetimes scale with T (75–250 periods). The per-period
+  probabilities of births, deaths and shocks are unchanged.
+
+`PAPER_LOADING_UPDATE` selects the EM loading update:
+
+- `coordinate`: the original update. Each change to D_s re-propagates λ
+  to every later time, so a sweep costs O(T²).
+- `path`: a Newton step on a whole loading path (one variable, one factor,
+  one active spell) with a tridiagonal solve, O(T). Same objective. This
+  is the only feasible choice at p = 50.
+
+MCMC caches P_t = I + Λ'Δ⁻¹Λ and updates it by rank 2 on each row move.
+The sampler is unchanged (the likelihood matches to 1e-13), but each D_s
+move still touches every later time.
+
+5 seeds each:
+
+| | update | method | RV | off-diag. RV | partial-corr. RV | q | block RV | AUROC | γ at t\* / elsewhere |
+|---|---|---|---|---|---|---|---|---|---|
+| Exp I, p = 10 | coordinate | EM | 0.90 | 0.79 | 0.60 | 1.99 | — | — | 1.00 / 0.09 |
+| | coordinate | MCMC | 0.92 | 0.82 | 0.67 | 1.72 | — | — | 0.54 / 0.05 |
+| | path | EM | 0.93 | 0.84 | 0.72 | 1.24 | — | — | 0.34 / 0.02 |
+| | path | MCMC | **0.95** | **0.88** | **0.78** | 1.29 | — | — | 0.25 / 0.01 |
+| Exp I, p = 50 (k = 15, seeds 1–4) | path | EM | 0.84 | 0.34 | — | — | — | — | 0.15 / 0.00 |
+| | path | MCMC | 0.87 | 0.37 | — | — | — | — | 0.02 / 0.02 |
+| Exp II, p = 10 | coordinate | EM | 0.94 | 0.90 | 0.91 | 0.61 | 0.92 | 0.58 | — |
+| | coordinate | MCMC | **0.95** | **0.92** | **0.92** | 0.80 | 0.92 | 0.56 | — |
+| | path | EM | 0.90 | 0.85 | 0.86 | 0.26 | 0.88 | 0.58 | — |
+| | path | MCMC | 0.94 | 0.91 | 0.91 | 0.62 | 0.91 | 0.53 | — |
+| Exp II, p = 50 | path | EM | 0.82 | 0.79 | 0.76 | 0.10 | 0.90 | 0.57 | — |
+| | path | MCMC | 0.83 | 0.80 | 0.77 | 0.12 | 0.90 | 0.51 | — |
+
+What changes from T = 50 to T = 250:
+
+- **Ω improves everywhere.**
+  - Experiment II at p = 50 goes from RV 0.46 to 0.82 and block RV from
+    0.52 to 0.90, above the paper's 0.69–0.71. The p = 50 gap at T = 50
+    came from too few observations per variable.
+  - Experiment I at p = 50 doubles its off-diagonal RV (0.12–0.18 to
+    0.34–0.37). It stays low because the true partial correlations are
+    weak (about 0.12).
+- **Shock detection does not improve.**
+  - AUROC is 0.51–0.58. Each shock is still a single jump seen at one
+    time point.
+  - At p = 50, recall is about 0.01–0.02.
+- **The changepoint is detected at p = 10 but not at p = 50.**
+- **The scale of Ω is off at p = 50 in Experiment II (q ≈ 0.1).** RV
+  measures direction, not size.
+- **Path EM is 30–80 times faster than coordinate EM.**
+  - In Experiment I it is better on every Ω metric.
+  - In Experiment II it keeps less scale and fewer shocks, but MCMC from
+    it nearly closes the gap.
+- **MCMC is expensive at p = 50.** Experiment I takes about 8.5 hours per
+  seed, because every spell lasts 250 periods.
+
+Multi-chain MCMC (`experiments/paper/multichain.jl`; Experiment II,
+p = 10, T = 50, 5 seeds; `results/paper/multichain/`):
+
+- Four chains started from coordinate EM, path EM, a shock-rich start
+  and a random start, then pooled.
+- Pooled AUROC is 0.71, against 0.66–0.69 for single chains and 0.65 for
+  EM. Pooling also gives the best precision and F1.
+- The chains' γ still differ by 0.09–0.25 after 1500 sweeps: the shock
+  indicators mix slowly.
+
 ## Evaluation metrics
 
 `active_precision_errors` reports, at each time point and on the active set:
