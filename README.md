@@ -672,8 +672,8 @@ move still touches every later time.
 | | coordinate | MCMC | 0.92 | 0.82 | 0.67 | 1.72 | — | — | 0.54 / 0.05 |
 | | path | EM | 0.93 | 0.84 | 0.72 | 1.24 | — | — | 0.34 / 0.02 |
 | | path | MCMC | **0.95** | **0.88** | **0.78** | 1.29 | — | — | 0.25 / 0.01 |
-| Exp I, p = 50 (k = 15, seeds 1–4) | path | EM | 0.84 | 0.34 | — | — | — | — | 0.15 / 0.00 |
-| | path | MCMC | 0.87 | 0.37 | — | — | — | — | 0.02 / 0.02 |
+| Exp I, p = 50 (k = 15) | path | EM | 0.84 | 0.33 | 0.33 | 0.96 | — | — | 0.16 / 0.004 |
+| | path | MCMC | 0.87 | 0.36 | 0.37 | 1.07 | — | — | 0.02 / 0.01 |
 | Exp II, p = 10 | coordinate | EM | 0.94 | 0.90 | 0.91 | 0.61 | 0.92 | 0.58 | — |
 | | coordinate | MCMC | **0.95** | **0.92** | **0.92** | 0.80 | 0.92 | 0.56 | — |
 | | path | EM | 0.90 | 0.85 | 0.86 | 0.26 | 0.88 | 0.58 | — |
@@ -688,13 +688,15 @@ What changes from T = 50 to T = 250:
     0.52 to 0.90, above the paper's 0.69–0.71. The p = 50 gap at T = 50
     came from too few observations per variable.
   - Experiment I at p = 50 doubles its off-diagonal RV (0.12–0.18 to
-    0.34–0.37). It stays low because the true partial correlations are
+    0.33–0.36). It stays low because the true partial correlations are
     weak (about 0.12).
 - **Shock detection does not improve.**
   - AUROC is 0.51–0.58. Each shock is still a single jump seen at one
     time point.
   - At p = 50, recall is about 0.01–0.02.
-- **The changepoint is detected at p = 10 but not at p = 50.**
+- **The changepoint is detected at p = 10 but only weakly at p = 50.**
+  At p = 50, EM puts γ = 0.16 at t\* against 0.004 elsewhere; MCMC does
+  not separate it (0.02 against 0.01).
 - **The scale of Ω is off at p = 50 in Experiment II (q ≈ 0.1).** RV
   measures direction, not size.
 - **Path EM is 30–80 times faster than coordinate EM.**

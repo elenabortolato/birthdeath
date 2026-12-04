@@ -1,0 +1,3 @@
+experiment,p,k,seed,method,rv,rfe,mse,norm_ratio,rfe_adjusted,offdiag_rv,partial_rv,n_matrices,gamma_at_change,gamma_elsewhere,a0,seconds
+I,50,15,5,em,0.827296,0.605228,0.279924,0.974324,0.561244,0.290943,0.298069,250,0.22,0.00354839,-5.22206,685.924
+I,50,15,5,mcmc,0.866763,0.58901,0.263741,1.07812,0.498071,0.334784,0.336457,250,0.02498,0.0124894,-4.37839,29345.1
